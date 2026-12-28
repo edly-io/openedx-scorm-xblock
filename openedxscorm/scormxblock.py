@@ -426,6 +426,16 @@ class ScormXBlock(ScormTrackingMixin, XBlock, CompletableXBlockMixin):
 
     @XBlock.handler
     def studio_submit(self, request, _suffix):
+        # The handler is reachable from the LMS and from any signed-in Studio user,
+        # and a package upload deletes and rewrites files in storage, which no
+        # field-data scoping protects. Refuse before touching anything.
+        if not self.can_edit_in_studio():
+            return Response(
+                json.dumps({"error": _("You do not have permission to edit this component.")}),
+                status=403,
+                content_type="application/json",
+                charset="utf8",
+            )
         self.display_name = request.params["display_name"]
         self.width = parse_int(request.params["width"], None)
         self.height = parse_int(request.params["height"], None)
@@ -1311,6 +1321,43 @@ class ScormXBlock(ScormTrackingMixin, XBlock, CompletableXBlockMixin):
         if StudentModule is None:
             return False
         return getattr(self.runtime, "user_is_staff", False)
+
+    def can_edit_in_studio(self):
+        """
+        Return True if the current user has Studio write access to the block's course.
+
+        The check is evaluated as in Studio (``service_variant="cms"``) even when
+        the handler is called from the LMS, so that LMS-only roles such as
+        Limited Staff do not gain edit rights. It fails closed: outside Open edX
+        (no ``common.djangoapps``), for anonymous users, for unknown users, and
+        for contexts that are not courses or legacy libraries (e.g. v2 content
+        libraries), it returns False. It never raises.
+        """
+        try:
+            # pylint: disable=import-outside-toplevel
+            from common.djangoapps.student.auth import has_studio_write_access
+            from django.contrib.auth import get_user_model
+            from opaque_keys.edx.keys import CourseKey
+        except ImportError:
+            return False
+        try:
+            user = self.get_current_user()
+            user_id = user.opt_attrs.get("edx-platform.user_id")
+            if not user_id or not user.opt_attrs.get("edx-platform.is_authenticated"):
+                return False
+            context_key = self.scope_ids.usage_id.context_key
+            if not isinstance(context_key, CourseKey):
+                return False
+            django_user = get_user_model().objects.get(pk=user_id)
+            return bool(
+                has_studio_write_access(django_user, context_key, service_variant="cms")
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.exception(
+                "Studio write access check failed for SCORM block %s; refusing",
+                self.scope_ids.usage_id,
+            )
+            return False
 
     @staticmethod
     def workbench_scenarios():

@@ -3,6 +3,7 @@ import io
 import json
 import subprocess
 import sys
+import types
 import unittest
 import zipfile
 
@@ -10,6 +11,8 @@ import zipfile
 from ddt import ddt, data
 from freezegun import freeze_time
 import mock
+from opaque_keys.edx.keys import CourseKey
+from opaque_keys.edx.locator import LibraryLocatorV2
 from webob import Request
 from xblock.field_data import DictFieldData
 
@@ -61,23 +64,72 @@ class ScormXBlockTests(unittest.TestCase):
         self.assertEqual(block.width, None)
         self.assertEqual(block.height, 450)
 
-    def test_save_settings_scorm(self):
+    STUDIO_SUBMIT_PARAMS = {
+        "display_name": "Test Block",
+        "width": "800",
+        "height": "450",
+        "has_score": "1",
+        "enable_navigation_menu": "0",
+        "enable_fullscreen_button": "1",
+        "navigation_menu_width": "",
+        "weight": "2",
+        "popup_on_launch": "0",
+        "file": None,
+    }
+
+    @mock.patch.object(ScormXBlock, "can_edit_in_studio", return_value=True)
+    def test_save_settings_scorm(self, _can_edit_in_studio):
         block = self.make_one()
 
-        fields = {
-            "display_name": "Test Block",
-            "has_score": "True",
-            "file": None,
-            "width": 800,
-            "height": 450,
-        }
+        response = block.studio_submit(
+            mock.Mock(method="POST", params=dict(self.STUDIO_SUBMIT_PARAMS)), ""
+        )
 
-        block.studio_submit(mock.Mock(method="POST", params=fields))
-        self.assertEqual(block.display_name, fields["display_name"])
-        self.assertEqual(block.has_score, fields["has_score"])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(block.display_name, "Test Block")
+        self.assertTrue(block.has_score)
         self.assertEqual(block.icon_class, "problem")
         self.assertEqual(block.width, 800)
         self.assertEqual(block.height, 450)
+        self.assertEqual(block.weight, 2)
+
+    @mock.patch.object(ScormXBlock, "can_edit_in_studio", return_value=False)
+    def test_studio_submit_without_studio_write_access_is_refused(self, _can_edit_in_studio):
+        block = self.make_one()
+        block.update_package_meta = mock.Mock()
+        block.clean_storage = mock.Mock()
+        block.extract_package = mock.Mock()
+        block.update_package_fields = mock.Mock()
+        params = dict(self.STUDIO_SUBMIT_PARAMS, file=mock.Mock(file=io.BytesIO(b"zip")))
+
+        response = block.studio_submit(mock.Mock(method="POST", params=params), "")
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("error", json.loads(response.body))
+        block.update_package_meta.assert_not_called()
+        block.clean_storage.assert_not_called()
+        block.extract_package.assert_not_called()
+        block.update_package_fields.assert_not_called()
+        self.assertEqual(block.display_name, "Scorm module")
+        self.assertEqual(block.weight, 1)
+
+    @mock.patch.object(ScormXBlock, "can_edit_in_studio", return_value=True)
+    def test_studio_submit_with_studio_write_access_replaces_the_package(
+        self, _can_edit_in_studio
+    ):
+        block = self.make_one()
+        block.update_package_meta = mock.Mock()
+        block.clean_storage = mock.Mock()
+        block.extract_package = mock.Mock()
+        block.update_package_fields = mock.Mock()
+        package_file = io.BytesIO(b"zip")
+        params = dict(self.STUDIO_SUBMIT_PARAMS, file=mock.Mock(file=package_file))
+
+        response = block.studio_submit(mock.Mock(method="POST", params=params), "")
+
+        self.assertEqual(response.status_code, 200)
+        block.clean_storage.assert_called_once_with()
+        block.extract_package.assert_called_once_with(package_file)
 
     @mock.patch.object(
         ScormXBlock, "extract_folder_path", new_callable=mock.PropertyMock
@@ -642,6 +694,88 @@ class ScormXBlockTests(unittest.TestCase):
         ]
         self.assertTrue(key in block.scorm_data for key in student_info_keys)
 
+
+
+@ddt
+class StudioWriteAccessTests(unittest.TestCase):
+    """
+    Tests of ``ScormXBlock.can_edit_in_studio``, which gates ``studio_submit``.
+    """
+
+    COURSE_KEY = CourseKey.from_string("course-v1:org+course+run")
+
+    def setUp(self):
+        self.has_studio_write_access = mock.Mock(return_value=True)
+        auth_module = types.ModuleType("common.djangoapps.student.auth")
+        auth_module.has_studio_write_access = self.has_studio_write_access
+        patcher = mock.patch.dict(sys.modules, {
+            "common": types.ModuleType("common"),
+            "common.djangoapps": types.ModuleType("common.djangoapps"),
+            "common.djangoapps.student": types.ModuleType("common.djangoapps.student"),
+            "common.djangoapps.student.auth": auth_module,
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.django_user = mock.Mock(name="django_user")
+        self.get_user_model = mock.Mock()
+        self.get_user_model.return_value.objects.get.return_value = self.django_user
+        patcher = mock.patch("django.contrib.auth.get_user_model", self.get_user_model)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def make_block(self, context_key=None, opt_attrs=None):
+        block = ScormXBlockTests.make_one()
+        block.scope_ids.usage_id.context_key = context_key or self.COURSE_KEY
+        user = block.runtime.service.return_value.get_current_user.return_value
+        user.opt_attrs = (
+            {"edx-platform.user_id": 7, "edx-platform.is_authenticated": True}
+            if opt_attrs is None else opt_attrs
+        )
+        return block
+
+    def test_course_author_can_edit(self):
+        block = self.make_block()
+
+        self.assertTrue(block.can_edit_in_studio())
+        self.get_user_model.return_value.objects.get.assert_called_once_with(pk=7)
+        self.has_studio_write_access.assert_called_once_with(
+            self.django_user, self.COURSE_KEY, service_variant="cms"
+        )
+
+    def test_user_without_studio_write_access_cannot_edit(self):
+        self.has_studio_write_access.return_value = False
+
+        self.assertFalse(self.make_block().can_edit_in_studio())
+
+    @data(
+        {"edx-platform.is_authenticated": False},
+        # A user id alone is not enough: the user must be authenticated.
+        {"edx-platform.user_id": 7, "edx-platform.is_authenticated": False},
+        {"edx-platform.user_id": 7},
+    )
+    def test_anonymous_user_cannot_edit(self, opt_attrs):
+        block = self.make_block(opt_attrs=opt_attrs)
+
+        self.assertFalse(block.can_edit_in_studio())
+        self.has_studio_write_access.assert_not_called()
+
+    def test_v2_library_block_cannot_be_edited_through_the_handler(self):
+        block = self.make_block(context_key=LibraryLocatorV2.from_string("lib:org:lib"))
+
+        self.assertFalse(block.can_edit_in_studio())
+        self.has_studio_write_access.assert_not_called()
+
+    def test_failed_check_refuses(self):
+        self.get_user_model.return_value.objects.get.side_effect = Exception("no such user")
+
+        with self.assertLogs("openedxscorm.scormxblock", level="ERROR"):
+            self.assertFalse(self.make_block().can_edit_in_studio())
+        self.has_studio_write_access.assert_not_called()
+
+    def test_outside_open_edx_nobody_can_edit(self):
+        with mock.patch.dict(sys.modules, {"common.djangoapps.student.auth": None}):
+            self.assertFalse(self.make_block().can_edit_in_studio())
 
 
 @ddt
